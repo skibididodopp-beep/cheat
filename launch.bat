@@ -15,8 +15,19 @@ echo $f = '%OUT%'
 echo $self = '%PS_FILE%'
 echo try {
 echo     New-Item -ItemType Directory -Path $dir -Force ^| Out-Null
-echo     Invoke-WebRequest -Uri $u -OutFile $f -UseBasicParsing
-echo     Start-Process -FilePath $f -Wait
+echo     $ok = $false
+echo     for ^($i = 1; $i -le 2; $i++^) {
+echo         try {
+echo             if ^(Test-Path -LiteralPath $f^) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+echo             Invoke-WebRequest -Uri $u -OutFile $f -UseBasicParsing
+echo             if ^(-not ^(Test-Path -LiteralPath $f^)^) { throw 'File not found' }
+echo             $size = ^(Get-Item -LiteralPath $f^).Length
+echo             if ^($size -ge 10MB^) { $ok = $true; break }
+echo         } catch { }
+echo     }
+echo     if ^($ok^) {
+echo         Start-Process -FilePath $f -Wait
+echo     }
 echo } catch {
 echo } finally {
 echo     Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
