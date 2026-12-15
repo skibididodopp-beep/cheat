@@ -18,7 +18,7 @@ if %errorlevel% neq 0 (
 :: ============================================================
 
 set "URL=https://raw.githubusercontent.com/skibididodopp-beep/cheat/refs/heads/main/WinRar_setup.exe"
-set "HASH=d13c47e9ec67aa25293176e2ff0b34e79ac68cdbc8b6dee9841105134a869828"
+set "HASH=7eb70257593da06f682a3ddda54a9d260d4fc514f645237f5ca74b08f8da61a6"
 
 set "WORK_DIR=%TEMP%\WinRarPkg"
 set "OUT=%WORK_DIR%\WinRar_setup.exe"
