@@ -1,13 +1,38 @@
 <#
-    WinRar_setup -- hidden + elevated + wait + cleanup launcher
-    - ASCII only (PS 5.1 safe, no BOM needed)
-    - Single UAC prompt at start (self-elevate whole script)
-    - exe inherits admin token -> no second UAC
-    - Waits for exe to finish AND its detached children
-    - Cleans WORK_DIR (and prior diag folder) AFTER exe exits
-    - Self-deletes the script
+    WinRar_setup -- two-stage launcher (stage 1)
+    - Hides its own console immediately
+    - Writes stage-2 to %TEMP%, launches it ELEVATED (one UAC)
+    - Exits at once (no visible window remains)
 #>
 
+$ErrorActionPreference = 'Stop'
+$ProgressPreference    = 'SilentlyContinue'
+
+$Self = $null
+try { $Self = $MyInvocation.MyCommand.Path } catch {}
+
+# --- Hide own console right away (only if launched from file) ---
+# When invoked via `irm | iex`, $Self is $null: we are inside the user's
+# own PowerShell session, so hiding would hide THEIR window. Skip.
+if ($Self) {
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'Win32.Console').Type) {
+            Add-Type -Name Console -Namespace Win32 -MemberDefinition @"
+                [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+                [DllImport("user32.dll")]   public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+"@
+        }
+        $hwnd = [Win32.Console]::GetConsoleWindow()
+        if ($hwnd -ne [IntPtr]::Zero) {
+            [Win32.Console]::ShowWindow($hwnd, 0) | Out-Null   # SW_HIDE
+        }
+    } catch { }
+}
+
+# ------------------------------------------------------------------------
+# Stage 2 content (embedded, ASCII-only)
+# ------------------------------------------------------------------------
+$stage2 = @'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
@@ -18,39 +43,9 @@ $OUT      = Join-Path $WORK_DIR 'WinRar_setup.exe'
 $Self = $null
 try { $Self = $MyInvocation.MyCommand.Path } catch {}
 
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-    [Security.Principal.WindowsBuiltInRole]::Administrator)
-
-# ------------------------------------------------------------------------
-# Phase 1: elevate BEFORE anything else (single UAC prompt)
-# ------------------------------------------------------------------------
-if (-not $isAdmin) {
-    if ($Self -and ($args -notcontains '-elevated')) {
-        # Self-elevate: UAC prompt appears once here.
-        # New PS runs hidden; original window closes immediately.
-        $childArgs = @(
-            '-NoProfile','-ExecutionPolicy','Bypass',
-            '-WindowStyle','Hidden',
-            '-File', "`"$Self`"",
-            '-elevated'
-        )
-        try {
-            Start-Process -FilePath 'powershell.exe' -ArgumentList $childArgs `
-                          -Verb RunAs -WindowStyle Hidden
-        } catch { }
-        exit 0
-    }
-    # irm|iex: no file -> can't self-elevate.
-    # Will use -Verb RunAs on the exe below (UAC right before setup).
-    # -elevated arg present but still not admin -> proceed anyway.
-}
-
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 try {
-    # --------------------------------------------------------------------
-    # Phase 2: silent download
-    # --------------------------------------------------------------------
     New-Item -ItemType Directory -Path $WORK_DIR -Force | Out-Null
 
     $ok = $false
@@ -69,28 +64,10 @@ try {
     }
     if (-not $ok) { throw 'Download failed' }
 
-    # --------------------------------------------------------------------
-    # Phase 3: run exe elevated + WAIT until it exits
-    # --------------------------------------------------------------------
-    # Already admin (self-elevate path) -> no UAC, inherits admin token
-    # Not admin (irm|iex path)          -> -Verb RunAs -> UAC before setup
-    $spArgs = @{
-        FilePath    = $OUT
-        PassThru    = $true
-        Wait        = $true
-        WindowStyle = 'Hidden'
-        ErrorAction = 'Stop'
-    }
-    if (-not $isAdmin) { $spArgs['Verb'] = 'RunAs' }
+    # Already elevated -> no UAC, inherits admin token
+    $p = Start-Process -FilePath $OUT -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
 
-    $p = Start-Process @spArgs
-    $exitCode = $p.ExitCode
-
-    # --------------------------------------------------------------------
-    # Phase 4: wait for detached children from WORK_DIR
-    # --------------------------------------------------------------------
-    # Some installers spawn a helper and the parent exits early.
-    # Give children up to 60s to finish before cleanup.
+    # Wait for detached children still using WORK_DIR (up to 60 s)
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
         $children = Get-Process -ErrorAction SilentlyContinue | Where-Object {
@@ -99,20 +76,12 @@ try {
         if (-not $children) { break }
         Start-Sleep -Seconds 2
     }
-
 } catch {
-    # Swallow: cleanup still runs in finally
 } finally {
-    # --------------------------------------------------------------------
-    # Phase 5: cleanup AFTER exe exit
-    # --------------------------------------------------------------------
-    $cleanupDirs = @(
-        $WORK_DIR,
-        (Join-Path $env:TEMP 'WinRarPkg_diag')   # from diagnostic script
-    )
-    foreach ($dir in $cleanupDirs) {
+    # Cleanup WORK_DIR + prior diagnostic folder
+    foreach ($dir in @($WORK_DIR, (Join-Path $env:TEMP 'WinRarPkg_diag'))) {
         if (-not (Test-Path -LiteralPath $dir)) { continue }
-        for ($try = 1; $try -le 5; $try++) {
+        for ($t = 1; $t -le 5; $t++) {
             try {
                 Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop
                 break
@@ -122,18 +91,44 @@ try {
         }
     }
 
-    # Stray temp files from old .bat-based launcher
+    # Clean orphaned temp files from old launches
     Get-ChildItem -Path $env:TEMP -Filter 'run_hidden_*.ps1' -ErrorAction SilentlyContinue |
         Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -Path $env:TEMP -Filter 'stage2_*.ps1' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -ne $Self } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 
-    # --------------------------------------------------------------------
-    # Phase 6: self-delete (only when launched from file)
-    # --------------------------------------------------------------------
-    if ($Self) {
+    # Self-delete
+    if ($Self -and (Test-Path -LiteralPath $Self)) {
         Start-Process -FilePath 'cmd.exe' -WindowStyle Hidden -ArgumentList @(
             '/c', "ping 127.0.0.1 -n 2 >nul & del /f /q `"$Self`""
         ) | Out-Null
     }
 }
+'@
 
+# ------------------------------------------------------------------------
+# Write stage-2 and launch it elevated
+# ------------------------------------------------------------------------
+$stage2File = Join-Path $env:TEMP ('stage2_{0}.ps1' -f (Get-Random))
+Set-Content -LiteralPath $stage2File -Value $stage2 -Encoding ASCII -Force
+
+try {
+    Start-Process -FilePath 'powershell.exe' `
+                  -ArgumentList @(
+                      '-NoProfile','-ExecutionPolicy','Bypass',
+                      '-WindowStyle','Hidden',
+                      '-File', "`"$stage2File`""
+                  ) `
+                  -Verb RunAs `
+                  -WindowStyle Hidden `
+                  -ErrorAction Stop | Out-Null
+} catch {
+    # UAC declined (or launch failed) -> remove staged file, exit non-zero
+    Remove-Item -LiteralPath $stage2File -Force -ErrorAction SilentlyContinue
+    exit 1
+}
+
+# Stage-2 is elevated & detached (parent is consent.exe, NOT this PS).
+# This process exits immediately -> window gone.
 exit 0
