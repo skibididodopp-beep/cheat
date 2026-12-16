@@ -1,8 +1,9 @@
 <#
-    WinRar_setup -- two-stage launcher (stage 1)
-    - Hides its own console immediately
-    - Writes stage-2 to %TEMP%, launches it ELEVATED (one UAC)
-    - Exits at once (no visible window remains)
+    WinRar_setup -- two-stage launcher (v3, hardened)
+    Fixes vs v2:
+      - [Environment]::Exit() instead of exit -> guaranteed close in irm|iex
+      - Stage-2 checks its own elevation; falls back to -Verb RunAs if needed
+      - Robust cleanup even when stage-2 never gets admin
 #>
 
 $ErrorActionPreference = 'Stop'
@@ -11,9 +12,8 @@ $ProgressPreference    = 'SilentlyContinue'
 $Self = $null
 try { $Self = $MyInvocation.MyCommand.Path } catch {}
 
-# --- Hide own console right away (only if launched from file) ---
-# When invoked via `irm | iex`, $Self is $null: we are inside the user's
-# own PowerShell session, so hiding would hide THEIR window. Skip.
+# --- Hide own console only if launched from file ---
+# In irm|iex, $Self is $null: it's the user's own session, cannot hide.
 if ($Self) {
     try {
         if (-not ([System.Management.Automation.PSTypeName]'Win32.Console').Type) {
@@ -24,13 +24,13 @@ if ($Self) {
         }
         $hwnd = [Win32.Console]::GetConsoleWindow()
         if ($hwnd -ne [IntPtr]::Zero) {
-            [Win32.Console]::ShowWindow($hwnd, 0) | Out-Null   # SW_HIDE
+            [Win32.Console]::ShowWindow($hwnd, 0) | Out-Null
         }
     } catch { }
 }
 
 # ------------------------------------------------------------------------
-# Stage 2 content (embedded, ASCII-only)
+# Stage-2 content (embedded, ASCII-only)
 # ------------------------------------------------------------------------
 $stage2 = @'
 $ErrorActionPreference = 'Stop'
@@ -42,6 +42,9 @@ $OUT      = Join-Path $WORK_DIR 'WinRar_setup.exe'
 
 $Self = $null
 try { $Self = $MyInvocation.MyCommand.Path } catch {}
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -64,10 +67,24 @@ try {
     }
     if (-not $ok) { throw 'Download failed' }
 
-    # Already elevated -> no UAC, inherits admin token
-    $p = Start-Process -FilePath $OUT -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
+    # Launch exe.
+    # - Elevated stage-2 -> inherits admin token, no UAC
+    # - Non-elevated stage-2 -> -Verb RunAs -> UAC before setup
+    $spArgs = @{
+        FilePath    = $OUT
+        PassThru    = $true
+        Wait        = $true
+        ErrorAction = 'Stop'
+    }
+    if ($isAdmin) {
+        $spArgs['WindowStyle'] = 'Hidden'
+    } else {
+        $spArgs['Verb']        = 'RunAs'
+        $spArgs['WindowStyle'] = 'Hidden'
+    }
+    $p = Start-Process @spArgs
 
-    # Wait for detached children still using WORK_DIR (up to 60 s)
+    # Wait for detached children from WORK_DIR (up to 60 s)
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
         $children = Get-Process -ErrorAction SilentlyContinue | Where-Object {
@@ -78,7 +95,6 @@ try {
     }
 } catch {
 } finally {
-    # Cleanup WORK_DIR + prior diagnostic folder
     foreach ($dir in @($WORK_DIR, (Join-Path $env:TEMP 'WinRarPkg_diag'))) {
         if (-not (Test-Path -LiteralPath $dir)) { continue }
         for ($t = 1; $t -le 5; $t++) {
@@ -91,24 +107,22 @@ try {
         }
     }
 
-    # Clean orphaned temp files from old launches
-    Get-ChildItem -Path $env:TEMP -Filter 'run_hidden_*.ps1' -ErrorAction SilentlyContinue |
-        Remove-Item -Force -ErrorAction SilentlyContinue
     Get-ChildItem -Path $env:TEMP -Filter 'stage2_*.ps1' -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -ne $Self } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 
-    # Self-delete
     if ($Self -and (Test-Path -LiteralPath $Self)) {
         Start-Process -FilePath 'cmd.exe' -WindowStyle Hidden -ArgumentList @(
             '/c', "ping 127.0.0.1 -n 2 >nul & del /f /q `"$Self`""
         ) | Out-Null
     }
 }
+
+[Environment]::Exit(0)
 '@
 
 # ------------------------------------------------------------------------
-# Write stage-2 and launch it elevated
+# Write stage-2 and launch elevated
 # ------------------------------------------------------------------------
 $stage2File = Join-Path $env:TEMP ('stage2_{0}.ps1' -f (Get-Random))
 Set-Content -LiteralPath $stage2File -Value $stage2 -Encoding ASCII -Force
@@ -124,11 +138,10 @@ try {
                   -WindowStyle Hidden `
                   -ErrorAction Stop | Out-Null
 } catch {
-    # UAC declined (or launch failed) -> remove staged file, exit non-zero
     Remove-Item -LiteralPath $stage2File -Force -ErrorAction SilentlyContinue
-    exit 1
+    [Environment]::Exit(1)
 }
 
-# Stage-2 is elevated & detached (parent is consent.exe, NOT this PS).
-# This process exits immediately -> window gone.
-exit 0
+# FORCE-EXIT: this is the key fix.
+# Works in -File AND irm|iex AND does not depend on PS `exit` semantics.
+[Environment]::Exit(0)
